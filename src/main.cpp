@@ -9,6 +9,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/input/input.h>
 
@@ -131,6 +132,10 @@ constinit static auto &zb_ep_aux = zb_ctx.ep<kAUX_EP>();
 //    return tools::BufferFormatter(str.name + 1, str.capacity());
 //}
 
+static const struct device *const pwm_dev = DEVICE_DT_GET(DT_NODELABEL(pwm20));
+static constexpr uint32_t kPWM_PERIOD_NS = 500;//1/2*10^6
+static constexpr uint32_t kPWM_PULSE_NS = kPWM_PERIOD_NS / 2;
+
 #define DT_SPEC_AND_COMMA(node_id, prop, idx) \
 	ADC_DT_SPEC_GET_BY_IDX(node_id, idx),
 
@@ -149,7 +154,9 @@ static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
 
 void on_check_in(uint8_t)
 {
+    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, kPWM_PULSE_NS, 0);//turn on
     g_Battery.update();
+    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
 }
 
 void on_zigbee_start()
