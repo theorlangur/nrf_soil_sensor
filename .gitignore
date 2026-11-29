@@ -1,0 +1,12 @@
+build*/
+pcb/production/
+pcb/*-backups/
+pcb/*.kicad_prl
+pcb/*.step
+pcb/*.lck
+pcb/fabrication-toolkit-options.json
+case/export/
+case/*.3mf
+case/*.FCBak
+.cache/
+compile_commands.json
