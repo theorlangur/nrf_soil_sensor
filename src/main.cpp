@@ -139,6 +139,7 @@ static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .different_thread = true
 }>(zb_ep, adc_channels, nullptr);
 
+//TODO: separate thread for measurements to not screw up zigbee timings
 
 void on_check_in(uint8_t)
 {
