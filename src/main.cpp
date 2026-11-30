@@ -110,6 +110,7 @@ constinit static zbm_dev_t zb_ctx{};
 //a shortcut for a convenient access
 constinit static auto &zb_ep = zb_ctx.ep<kEP>();
 
+static const constexpr auto kAttrMeasuredValue = ^^zbm::zcl::soil_moisture_basic_t::measured_value;
 /**********************************************************************/
 /* Device defines                                                     */
 /**********************************************************************/
@@ -131,6 +132,8 @@ static const struct adc_dt_spec adc_channels[] = {
 			     DT_SPEC_AND_COMMA)
 };
 
+static const struct adc_dt_spec soil_adc_channel = ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 1);
+
 static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .maxBatteryVoltage = 3600,//mV
     .minBatteryVoltage = 1700,//mV
@@ -139,13 +142,43 @@ static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .different_thread = true
 }>(zb_ep, adc_channels, nullptr);
 
-//TODO: separate thread for measurements to not screw up zigbee timings
+static struct k_work battery_measure_work;
+static struct k_work soil_moisture_measure_work;
+
+static void do_battery_measure(struct k_work *work)
+{
+    g_Battery.update();
+}
+
+static void do_soil_moisture_measure(struct k_work *work)
+{
+    constexpr int kMaxRawADC = 0x3fff;
+    uint16_t buf;
+    struct adc_sequence sequence = {
+	.buffer = &buf,
+	/* buffer size in bytes, not number of samples */
+	.buffer_size = sizeof(buf),
+    };
+    (void)adc_sequence_init_dt(&soil_adc_channel, &sequence);
+    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, kPWM_PULSE_NS, 0);//turn on
+    k_busy_wait(50);//50us
+    int err = adc_read_dt(&soil_adc_channel, &sequence);
+    if (err == 0)
+    {
+	//Note: can use raw value of buf: 0..0x3fff
+	//int32_t batteryVoltage = (int32_t)buf;
+	static zbm::alarm_ext_16_t g_Callback;
+	g_Callback.Setup([buf]{
+	    zb_ep.template set<kAttrMeasuredValue>(int(buf) * 100 / kMaxRawADC);
+	}, 0);
+    }
+    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
+}
 
 void on_check_in(uint8_t)
 {
-    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, kPWM_PULSE_NS, 0);//turn on
-    g_Battery.update();
-    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
+    k_work_submit(&battery_measure_work);
+    k_work_submit(&soil_moisture_measure_work);
 }
 
 void on_zigbee_start()
@@ -223,10 +256,20 @@ void on_dev_cb_error(int err)
 
 int main(void)
 {
+    k_work_init(&battery_measure_work, do_battery_measure);
+    k_work_init(&soil_moisture_measure_work, do_soil_moisture_measure);
+
     int err = settings_subsys_init();
     //zbm::g_GlobalErrorHandler = ultimate_zb_fail;
 
     g_Battery.setup();
+
+    if (!adc_is_ready_dt(&soil_adc_channel)) {
+	return -ENODEV;
+    }
+    err = adc_channel_setup_dt(&soil_adc_channel);
+    if (err < 0)
+	return err;
 
     /* Register callback for handling ZCL commands. */
     auto dev_cb = zbm::tpl_device_cb<
