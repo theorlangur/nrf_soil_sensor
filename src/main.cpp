@@ -21,7 +21,7 @@
 #include <nrfzbmcpp/zbm.hpp>
 #include "zb/zb_mem_cfg.hpp"
 #include <nrfzbmcpp/zcl/zbm_zcl_basic.hpp>
-#include <nrfzbmcpp/zcl/zbm_zcl_on_off.hpp>
+#include <nrfzbmcpp/zcl/zbm_zcl_soil_moisture.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_power_config.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_power_config_tools.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_poll_ctrl.hpp>
@@ -59,35 +59,25 @@ static bool g_ZigbeeReady = false;
 
 
 /* Device endpoint, used to receive light controlling commands. */
-constexpr int8_t kTX_POWER = 7;
 constexpr uint8_t kEP = 1;
-constexpr uint8_t kAUX_EP = 2;
 constexpr uint16_t kDEV_ID = 0xDAAD;
 
 
 struct ep1_t
 {
     zbm::zcl::basic_names_t basic_attr;
-    zbm::zcl::on_off_client_t on_off_client;
+    zbm::zcl::soil_moisture_basic_t soil_moisture;
     zbm::zcl::power_cfg_battery_info_t battery_info;
     zbm::zcl::poll_ctrl_auto_t poll_ctrl;
-};
-
-struct ep2_t
-{
-    zbm::zcl::on_off_client_t on_off_client;
 };
 
 struct device_ctx_t
 {
     [[=zbm::ep_a{.ep = kEP, .dev_id=kDEV_ID, .dev_ver=1}]]
     ep1_t ep1;
-    [[=zbm::ep_a{.ep = kAUX_EP, .dev_id=kDEV_ID, .dev_ver=1}]]
-    ep2_t ep2;
 };
 
 //attribute shortcuts for template arguments
-constexpr auto kCmdToggle  = ^^zbm::zcl::on_off_client_t::toggle;
 
 /* Zigbee device application context storage. */
 static constinit device_ctx_t dev_ctx = zbm::const_init_device<device_ctx_t
@@ -109,8 +99,6 @@ static constinit device_ctx_t dev_ctx = zbm::const_init_device<device_ctx_t
 		}
 	    }
 	}
-    },
-    .ep2={
     }
 }
 >{}
@@ -121,7 +109,6 @@ constinit static zbm_dev_t zb_ctx{};
 
 //a shortcut for a convenient access
 constinit static auto &zb_ep = zb_ctx.ep<kEP>();
-constinit static auto &zb_ep_aux = zb_ctx.ep<kAUX_EP>();
 
 /**********************************************************************/
 /* Device defines                                                     */
@@ -146,9 +133,10 @@ static const struct adc_dt_spec adc_channels[] = {
 
 static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .maxBatteryVoltage = 3600,//mV
-    .minBatteryVoltage = 800,//mV
+    .minBatteryVoltage = 1700,//mV
     .with_regulators = false,
-    .disconnect_adc = false
+    .disconnect_adc = false,
+    .different_thread = true
 }>(zb_ep, adc_channels, nullptr);
 
 
@@ -219,7 +207,6 @@ static void zb_button_input_cb(struct input_event *evt, void *user_data)
 	    break;
 	case ZB_FACTORY_RESET://long press
 	    {
-		printk("factory reset\r\n");
 		zigbee_schedule_callback(zb_bdb_reset_via_local_action,0);
 	    }
 	default:
@@ -227,32 +214,6 @@ static void zb_button_input_cb(struct input_event *evt, void *user_data)
     }
 }
 INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(long_presses_zb)), zb_button_input_cb, NULL);
-
-//static void main_button_input_cb(struct input_event *evt, void *user_data)
-//{
-//    printk("main_button_input_cb: %d; val=%d\r\n", evt->code, evt->value);
-//    if (evt->sync == 0 || evt->value == 0) {
-//	return;
-//    }
-//
-//    switch(evt->code)
-//    {
-//	case EP1_CLICK://short press
-//	    printk("short press\r\n");
-//	    zigbee_schedule_callback([](uint8_t){ 
-//            zb_ep.send_cmd<kCmdToggle, {.response = false}>(); 
-//        },0);
-//	    break;
-//	case EP2_CLICK://long press
-//	    printk("long press\r\n");
-//	    zigbee_schedule_callback([](uint8_t){ zb_ep_aux.send_cmd<kCmdToggle, {.response = false}>(); },0);
-//	    break;
-//	default:
-//	    break;
-//    }
-//}
-//
-//INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(long_presses)), main_button_input_cb, NULL);
 
 void on_dev_cb_error(int err)
 {
