@@ -25,13 +25,14 @@
 #include <nrfzbmcpp/zcl/zbm_zcl_power_config.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_power_config_tools.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_poll_ctrl.hpp>
+#include <nrfzbmcpp/misc_zc/zbm_misc_zc_sensor_ctrl.hpp>
 
 using namespace zbm::zcl::literals;
 
 constexpr bool kDebug = false;
 
 constexpr uint32_t kKeepAliveTimeout = 1000*60*80;//80min
-//constexpr zb_time_t kWakeUpDurationMS = 8 * 1000;
+constexpr zb_time_t kDefaultSoilMoistureMeasurementIntervals = 10 * 1000;//10s
 
 constexpr auto kInitialCheckInInterval = 60_min_to_qs;
 constexpr auto kInitialLongPollInterval = 70_min_to_qs;//this has to be big in order for the device not to perform permanent parent requests
@@ -62,6 +63,7 @@ static bool g_ZigbeeReady = false;
 constexpr uint8_t kEP = 1;
 constexpr uint16_t kDEV_ID = 0xDAAD;
 
+zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param);
 
 struct ep1_t
 {
@@ -69,12 +71,20 @@ struct ep1_t
     zbm::zcl::soil_moisture_basic_t soil_moisture;
     zbm::zcl::power_cfg_battery_info_t battery_info;
     zbm::zcl::poll_ctrl_auto_t poll_ctrl;
+    zbm::misc_zc::sensor_ctrl_t sensor_ctrl;
+};
+
+struct internal_config_t
+{
+    uint16_t air_dry_percentage = 9000;//in percentage * 100 (e.g. 90% = 90 * 100 = 9000)
+    uint16_t water_wet_percentage = 5000;//in percentage * 100 (e.g. 90% = 90 * 100 = 9000)
 };
 
 struct device_ctx_t
 {
     [[=zbm::ep_a{.ep = kEP, .dev_id=kDEV_ID, .dev_ver=1}]]
     ep1_t ep1;
+    internal_config_t cfg;
 };
 
 //attribute shortcuts for template arguments
@@ -98,8 +108,13 @@ static constinit device_ctx_t dev_ctx = zbm::const_init_device<device_ctx_t
 		    .long_poll_interval = kInitialLongPollInterval
 		}
 	    }
+	},
+	.sensor_ctrl = {
+	    .internal_measurements_interval_ms = kDefaultSoilMoistureMeasurementIntervals,
+	    .calibrate = calibrate_soil_sensor
 	}
-    }
+    },
+    .cfg = {}
 }
 >{}
 ;
@@ -165,6 +180,28 @@ static void do_soil_moisture_measure(struct k_work *work)
     int err = adc_read_dt(&soil_adc_channel, &sequence);
     if (err == 0)
     {
+	int32_t moistVoltage = (int32_t)buf;
+	adc_raw_to_millivolts_dt(&soil_adc_channel,
+		&moistVoltage);
+	int32_t batteryVoltage;
+	{
+
+                struct adc_sequence sequence = {
+                    .buffer = &buf,
+                    /* buffer size in bytes, not number of samples */
+                    .buffer_size = sizeof(buf),
+                };
+                (void)adc_sequence_init_dt(&adc_channels[0], &sequence);
+
+                int err = adc_read_dt(&adc_channels[0], &sequence);
+                if (err == 0)
+		{
+                    batteryVoltage = (int32_t)buf;
+                    adc_raw_to_millivolts_dt(&adc_channels[0],
+                            &batteryVoltage);
+		}
+	}
+	printk("measured soil moisture as %d\r\n", int(moistVoltage) * 100 / batteryVoltage);
 	//Note: can use raw value of buf: 0..0x3fff
 	//int32_t batteryVoltage = (int32_t)buf;
 	static zbm::alarm_ext_16_t g_Callback;
@@ -179,6 +216,11 @@ void on_check_in(uint8_t)
 {
     k_work_submit(&battery_measure_work);
     k_work_submit(&soil_moisture_measure_work);
+}
+
+zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
+{
+    return {};
 }
 
 void on_zigbee_start()
@@ -270,6 +312,13 @@ int main(void)
     err = adc_channel_setup_dt(&soil_adc_channel);
     if (err < 0)
 	return err;
+
+	//   printk("measure loop\r\n");
+	//   while (1) {
+	//k_msleep(2000);
+	//printk("measuring...\r\n");
+	//do_soil_moisture_measure(nullptr);
+	//   }
 
     /* Register callback for handling ZCL commands. */
     auto dev_cb = zbm::tpl_device_cb<
