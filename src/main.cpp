@@ -39,6 +39,7 @@ constexpr auto kInitialLongPollInterval = 70_min_to_qs;//this has to be big in o
 constexpr zb_time_t kWakeUpLongPoll = 250;
 constexpr zb_time_t kTurboPoll = 10000;
 constexpr zb_time_t kWakeWindowDurationTicks  = ZB_MILLISECONDS_TO_BEACON_INTERVAL(10000);
+constexpr uint32_t kMoistureMesaureDurationUS = 50;//50 microseconds
 
 constexpr auto EP1_CLICK = INPUT_KEY_A;
 constexpr auto EP2_CLICK = INPUT_KEY_X;
@@ -157,17 +158,13 @@ static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .different_thread = true
 }>(zb_ep, adc_channels, nullptr);
 
-static struct k_work battery_measure_work;
+static struct k_work calibrate_soil_moisture_sensor_work;
 static struct k_work soil_moisture_measure_work;
-
-static void do_battery_measure(struct k_work *work)
-{
-    g_Battery.update();
-}
 
 static void do_soil_moisture_measure(struct k_work *work)
 {
-    constexpr int kMaxRawADC = 0x3fff;
+    g_Battery.update();
+
     uint16_t buf;
     struct adc_sequence sequence = {
 	.buffer = &buf,
@@ -176,50 +173,49 @@ static void do_soil_moisture_measure(struct k_work *work)
     };
     (void)adc_sequence_init_dt(&soil_adc_channel, &sequence);
     pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, kPWM_PULSE_NS, 0);//turn on
-    k_busy_wait(50);//50us
+    k_busy_wait(kMoistureMesaureDurationUS);
     int err = adc_read_dt(&soil_adc_channel, &sequence);
     if (err == 0)
     {
 	int32_t moistVoltage = (int32_t)buf;
 	adc_raw_to_millivolts_dt(&soil_adc_channel,
 		&moistVoltage);
-	int32_t batteryVoltage;
-	{
+	int32_t batteryVoltage = g_Battery.last_measured_voltage;
+	uint16_t measuredPercentage = uint16_t(int(moistVoltage) * 10000 / batteryVoltage);
+	uint16_t low = dev_ctx.cfg.water_wet_percentage;
+	uint16_t hi = dev_ctx.cfg.air_dry_percentage;
+	if (low > hi) std::swap(low, hi);//to make sure we don't get weird numbers. although the fact of such values is ofc wrong
+	uint16_t clampedPercentage = std::clamp(measuredPercentage, low, hi);
+	uint16_t range = hi - low;
+	uint16_t soilMoisture = 10000 - ((clampedPercentage - low) * 10000 / range);//it's inverted
 
-                struct adc_sequence sequence = {
-                    .buffer = &buf,
-                    /* buffer size in bytes, not number of samples */
-                    .buffer_size = sizeof(buf),
-                };
-                (void)adc_sequence_init_dt(&adc_channels[0], &sequence);
-
-                int err = adc_read_dt(&adc_channels[0], &sequence);
-                if (err == 0)
-		{
-                    batteryVoltage = (int32_t)buf;
-                    adc_raw_to_millivolts_dt(&adc_channels[0],
-                            &batteryVoltage);
-		}
-	}
-	printk("measured soil moisture as %d\r\n", int(moistVoltage) * 100 / batteryVoltage);
-	//Note: can use raw value of buf: 0..0x3fff
-	//int32_t batteryVoltage = (int32_t)buf;
+	printk("measured soil moisture as %d; calculated as %.2f\r\n", measuredPercentage, float(soilMoisture) / 100.f);
 	static zbm::alarm_ext_16_t g_Callback;
-	g_Callback.Setup([buf]{
-	    zb_ep.template set<kAttrMeasuredValue>(int(buf) * 100 / kMaxRawADC);
+	g_Callback.Setup([soilMoisture]{
+	    zb_ep.template set<kAttrMeasuredValue>(soilMoisture);
 	}, 0);
     }
     pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
 }
 
+static uint32_t soil_moisture_calibration_param = 0;
+static void do_soil_moisture_calibration(struct k_work *work)
+{
+    //depending on the param: measure, update
+
+    //let's update measurements according to the new calibrated value
+    k_work_submit(&soil_moisture_measure_work);
+}
+
 void on_check_in(uint8_t)
 {
-    k_work_submit(&battery_measure_work);
     k_work_submit(&soil_moisture_measure_work);
 }
 
 zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
 {
+    soil_moisture_calibration_param = param;
+    k_work_submit(&calibrate_soil_moisture_sensor_work);
     return {};
 }
 
@@ -319,6 +315,8 @@ int main(void)
 	//printk("measuring...\r\n");
 	//do_soil_moisture_measure(nullptr);
 	//   }
+
+    //TODO: ZB settings storage!
 
     /* Register callback for handling ZCL commands. */
     auto dev_cb = zbm::tpl_device_cb<
