@@ -56,7 +56,7 @@ namespace soil{
 
     void interval_updated(uint16_t interval)
     {
-	k_work_reschedule(&soil_moisture_measure_work, K_MSEC(interval));
+	k_work_reschedule(&soil_moisture_measure_work, K_MSEC(interval * 100));
     }
 
     void start()
@@ -104,7 +104,7 @@ namespace soil{
     static void do_soil_moisture_measure(struct k_work *work)
     {
 	zbm::tools::scope_exit_t reschedule_on_leave = []{
-	    auto timeout = g_Cfg.pSensorCtrl ? K_MSEC(g_Cfg.pSensorCtrl->internal_measurements_interval_ms) : K_MSEC(kDefaultSoilMoistureMeasurementIntervals);
+	    auto timeout = g_Cfg.pSensorCtrl ? K_MSEC(g_Cfg.pSensorCtrl->internal_measurements_interval * 100) : K_MSEC(kDefaultSoilMoistureMeasurementIntervals * 100);
 	    k_work_reschedule(&soil_moisture_measure_work, timeout);
 	};
 

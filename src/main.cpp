@@ -80,7 +80,7 @@ struct persistent_cfg_t
     uint8_t version = kCurrentStreamingVersion;
     uint8_t unused = 0;
     soil::calibration_data_t calibration_data;
-    uint16_t measurement_interval_ms;
+    uint16_t measurement_interval;
 };
 
 //attribute shortcuts for template arguments
@@ -106,7 +106,7 @@ static constinit device_ctx_t dev_ctx = zbm::const_init_device<device_ctx_t
 	    }
 	},
 	.sensor_ctrl = {
-	    .internal_measurements_interval_ms = soil::kDefaultSoilMoistureMeasurementIntervals,
+	    .internal_measurements_interval = soil::kDefaultSoilMoistureMeasurementIntervals,
 	    .calibrate = calibrate_soil_sensor
 	}
     },
@@ -122,7 +122,7 @@ constinit static zbm_dev_t zb_ctx{};
 constinit static auto &zb_ep = zb_ctx.ep<kEP>();
 
 static const constexpr auto kAttrMeasuredValue = ^^zbm::zcl::soil_moisture_basic_t::measured_value;
-static const constexpr auto kAttrMeasurementInterval = ^^zbm::misc_zc::sensor_ctrl_t::internal_measurements_interval_ms;
+static const constexpr auto kAttrMeasurementInterval = ^^zbm::misc_zc::sensor_ctrl_t::internal_measurements_interval;
 /**********************************************************************/
 /* Device defines                                                     */
 /**********************************************************************/
@@ -249,7 +249,7 @@ extern "C" void app_cfg_nvram_read(zb_uint8_t page, zb_uint32_t pos, zb_uint16_t
 	case kCurrentStreamingVersion:
 	    {
 		dev_ctx.cfg = ds.calibration_data;
-		dev_ctx.ep1.sensor_ctrl.internal_measurements_interval_ms = ds.measurement_interval_ms;
+		dev_ctx.ep1.sensor_ctrl.internal_measurements_interval = ds.measurement_interval;
 	    }
 	    break;
 	    /* case 0: migrate_v0_to_v1(&ds); m_cfg = ds; break; */
@@ -262,7 +262,7 @@ extern "C" zb_ret_t app_cfg_nvram_write(zb_uint8_t page, zb_uint32_t pos)
 {
     persistent_cfg_t ds = {};
     ds.calibration_data = dev_ctx.cfg;
-    ds.measurement_interval_ms = dev_ctx.ep1.sensor_ctrl.internal_measurements_interval_ms;
+    ds.measurement_interval = dev_ctx.ep1.sensor_ctrl.internal_measurements_interval;
     auto r = zb_nvram_write_data(page, pos,
      (zb_uint8_t *)&ds, sizeof(ds));
     return r;

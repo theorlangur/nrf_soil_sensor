@@ -7,7 +7,7 @@
 #include <nrfzbmcpp/misc_zc/zbm_misc_zc_sensor_ctrl.hpp>
 
 namespace soil{
-    constexpr zb_time_t kDefaultSoilMoistureMeasurementIntervals = 10 * 1000;//10s
+    constexpr zb_time_t kDefaultSoilMoistureMeasurementIntervals = 10 * 10;//10s
 
     enum class calibration_type_t: uint32_t
     {
