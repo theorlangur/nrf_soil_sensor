@@ -41,9 +41,6 @@ constexpr zb_time_t kTurboPoll = 10000;
 constexpr zb_time_t kWakeWindowDurationTicks  = ZB_MILLISECONDS_TO_BEACON_INTERVAL(10000);
 constexpr uint32_t kMoistureMesaureDurationUS = 50;//50 microseconds
 
-constexpr auto EP1_CLICK = INPUT_KEY_A;
-constexpr auto EP2_CLICK = INPUT_KEY_X;
-
 constexpr auto ZB_WAKEUP = INPUT_KEY_A;
 constexpr auto ZB_FACTORY_RESET = INPUT_KEY_X;
 
@@ -88,6 +85,15 @@ struct device_ctx_t
     internal_config_t cfg;
 };
 
+constexpr uint8_t kCurrentStreamingVersion = 1;
+struct persistent_cfg_t
+{
+    uint8_t version = kCurrentStreamingVersion;
+    uint8_t unused = 0;
+    internal_config_t calibration_data;
+    uint16_t measurement_interval_ms;
+};
+
 //attribute shortcuts for template arguments
 
 /* Zigbee device application context storage. */
@@ -127,6 +133,7 @@ constinit static zbm_dev_t zb_ctx{};
 constinit static auto &zb_ep = zb_ctx.ep<kEP>();
 
 static const constexpr auto kAttrMeasuredValue = ^^zbm::zcl::soil_moisture_basic_t::measured_value;
+static const constexpr auto kAttrMeasurementInterval = ^^zbm::misc_zc::sensor_ctrl_t::internal_measurements_interval_ms;
 /**********************************************************************/
 /* Device defines                                                     */
 /**********************************************************************/
@@ -158,13 +165,20 @@ static constinit auto g_Battery = zbm::zcl::make_battery_measurements_block<{
     .different_thread = true
 }>(zb_ep, adc_channels, nullptr);
 
-static struct k_work calibrate_soil_moisture_sensor_work;
-static struct k_work soil_moisture_measure_work;
-
-static void do_soil_moisture_measure(struct k_work *work)
+enum class calibration_type_t: uint32_t
 {
-    g_Battery.update();
+    Dry,
+    Wet
+};
+static struct k_work calibrate_soil_moisture_sensor_work;
 
+static void do_soil_moisture_measure(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(soil_moisture_measure_work, do_soil_moisture_measure);
+
+void app_cfg_save_cb(zb_uint8_t unused);
+
+std::expected<int32_t, int> measure_soil_moisture_raw()
+{
     uint16_t buf;
     struct adc_sequence sequence = {
 	.buffer = &buf,
@@ -173,6 +187,10 @@ static void do_soil_moisture_measure(struct k_work *work)
     };
     (void)adc_sequence_init_dt(&soil_adc_channel, &sequence);
     pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, kPWM_PULSE_NS, 0);//turn on
+    zbm::tools::scope_exit_t reset_pwm_on_leave = []{
+	pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
+    };
+
     k_busy_wait(kMoistureMesaureDurationUS);
     int err = adc_read_dt(&soil_adc_channel, &sequence);
     if (err == 0)
@@ -180,14 +198,39 @@ static void do_soil_moisture_measure(struct k_work *work)
 	int32_t moistVoltage = (int32_t)buf;
 	adc_raw_to_millivolts_dt(&soil_adc_channel,
 		&moistVoltage);
+	return moistVoltage;
+    }
+    return std::unexpected(err);
+}
+
+//converts percentage into integer percentage * 100 (100% = 10000)
+constexpr uint16_t operator ""_moist(long double v)
+{
+    return uint16_t(v * 100);
+}
+
+//converts percentage into integer percentage * 100 (100% = 10000)
+constexpr uint16_t operator ""_moist(unsigned long long v)
+{
+    return uint16_t(v * 100);
+}
+
+static void do_soil_moisture_measure(struct k_work *work)
+{
+    g_Battery.update();
+    auto moisture_raw = measure_soil_moisture_raw();
+    if (moisture_raw.has_value())
+    {
+	int32_t moistVoltage = *moisture_raw;
 	int32_t batteryVoltage = g_Battery.last_measured_voltage;
-	uint16_t measuredPercentage = uint16_t(int(moistVoltage) * 10000 / batteryVoltage);
+	uint16_t measuredPercentage = uint16_t(int(moistVoltage) * 100_moist / batteryVoltage);
 	uint16_t low = dev_ctx.cfg.water_wet_percentage;
 	uint16_t hi = dev_ctx.cfg.air_dry_percentage;
 	if (low > hi) std::swap(low, hi);//to make sure we don't get weird numbers. although the fact of such values is ofc wrong
 	uint16_t clampedPercentage = std::clamp(measuredPercentage, low, hi);
 	uint16_t range = hi - low;
-	uint16_t soilMoisture = 10000 - ((clampedPercentage - low) * 10000 / range);//it's inverted
+	if (!range) range = 1;//avoiding div by zero
+	uint16_t soilMoisture = 100_moist - ((clampedPercentage - low) * 100_moist / range);//it's inverted
 
 	printk("measured soil moisture as %d; calculated as %.2f\r\n", measuredPercentage, float(soilMoisture) / 100.f);
 	static zbm::alarm_ext_16_t g_Callback;
@@ -195,21 +238,40 @@ static void do_soil_moisture_measure(struct k_work *work)
 	    zb_ep.template set<kAttrMeasuredValue>(soilMoisture);
 	}, 0);
     }
-    pwm_set(pwm_dev, 0, kPWM_PERIOD_NS, 0, 0);//turn off
+    k_work_reschedule(&soil_moisture_measure_work, K_MSEC(dev_ctx.ep1.sensor_ctrl.internal_measurements_interval_ms));
 }
 
 static uint32_t soil_moisture_calibration_param = 0;
 static void do_soil_moisture_calibration(struct k_work *work)
 {
     //depending on the param: measure, update
-
-    //let's update measurements according to the new calibrated value
-    k_work_submit(&soil_moisture_measure_work);
-}
-
-void on_check_in(uint8_t)
-{
-    k_work_submit(&soil_moisture_measure_work);
+    g_Battery.update();
+    auto moisture_raw = measure_soil_moisture_raw();
+    if (moisture_raw)
+    {
+	int32_t moistVoltage = *moisture_raw;
+	int32_t batteryVoltage = g_Battery.last_measured_voltage;
+	uint16_t measuredPercentage = uint16_t(int(moistVoltage) * 100_moist / batteryVoltage);
+	switch((calibration_type_t)soil_moisture_calibration_param)
+	{
+	    case calibration_type_t::Dry:
+		dev_ctx.cfg.air_dry_percentage = std::clamp(measuredPercentage, 1_moist/*1%*/, 100_moist/*100%*/);
+		if (dev_ctx.cfg.air_dry_percentage < dev_ctx.cfg.water_wet_percentage)
+		    dev_ctx.cfg.water_wet_percentage = dev_ctx.cfg.air_dry_percentage - 1_moist;//at least 1% range
+		break;
+	    case calibration_type_t::Wet:
+		dev_ctx.cfg.water_wet_percentage = std::clamp(measuredPercentage, 0_moist/*1%*/, 99_moist/*99%*/);
+		if (dev_ctx.cfg.air_dry_percentage < dev_ctx.cfg.water_wet_percentage)
+		    dev_ctx.cfg.air_dry_percentage = dev_ctx.cfg.water_wet_percentage + 1_moist;//at least 1% range
+		break;
+	    default:
+		return;//not updating anything, returning
+	}
+	//let's update measurements according to the new calibrated value
+	k_work_reschedule(&soil_moisture_measure_work, K_NO_WAIT);
+	//save new configuration
+	zigbee_schedule_callback(app_cfg_save_cb, 0);
+    }
 }
 
 zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
@@ -219,12 +281,17 @@ zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
     return {};
 }
 
+void on_measurement_interval(uint16_t interval)
+{
+}
+
 void on_zigbee_start()
 {
     printk("on_zigbee_start\r\n");
     g_ZigbeeReady = true;
-    configure_poll_control<{.ep = kEP, .callback_on_check_in = on_check_in, .sleepy_end_device = true}>(dev_ctx.ep1.poll_ctrl);
-    g_Battery.update();
+    configure_poll_control<{.ep = kEP, .callback_on_check_in = nullptr, .sleepy_end_device = true}>(dev_ctx.ep1.poll_ctrl);
+    //initial
+    k_work_schedule(&soil_moisture_measure_work, K_NO_WAIT);
 }
 
 /**@brief Zigbee stack event handler.
@@ -237,6 +304,7 @@ extern "C" void zboss_signal_handler(zb_bufid_t bufid)
         zb_zdo_app_signal_hdr_t *pHdr;
         auto signalId = zb_get_app_signal(bufid, &pHdr);
 
+	printk("zboss_signal_handler: signal: %d;\r\n", signalId);
 	auto ret = zbm::tpl_signal_handler<zb_ctx,
 	    zbm::sig_handlers_t{ZB_BDB_SIGNAL_DEVICE_REBOOT, ^^on_zigbee_start},
 	    zbm::sig_handlers_t{ZB_BDB_SIGNAL_STEERING, ^^on_zigbee_start},
@@ -292,10 +360,58 @@ void on_dev_cb_error(int err)
     printk("on_dev_cb_error: %d\r\n", err);
 }
 
+extern "C" void app_cfg_nvram_read(zb_uint8_t page, zb_uint32_t pos, zb_uint16_t len)
+{
+    persistent_cfg_t ds = { 0 };
+    zb_uint16_t n = (len < sizeof(ds)) ? len : (zb_uint16_t)sizeof(ds);
+    if (zb_nvram_read_data(page, pos, (zb_uint8_t *)&ds, n) != RET_OK) {
+	return; /* keep compiled-in defaults */
+    }
+    switch (ds.version) {
+	case kCurrentStreamingVersion:
+	    {
+		dev_ctx.cfg = ds.calibration_data;
+		dev_ctx.ep1.sensor_ctrl.internal_measurements_interval_ms = ds.measurement_interval_ms;
+	    }
+	    break;
+	    /* case 0: migrate_v0_to_v1(&ds); m_cfg = ds; break; */
+	default:
+	    break; /* unknown version: defaults */
+    }
+}
+
+extern "C" zb_ret_t app_cfg_nvram_write(zb_uint8_t page, zb_uint32_t pos)
+{
+    persistent_cfg_t ds = {};
+    ds.calibration_data = dev_ctx.cfg;
+    ds.measurement_interval_ms = dev_ctx.ep1.sensor_ctrl.internal_measurements_interval_ms;
+    auto r = zb_nvram_write_data(page, pos,
+     (zb_uint8_t *)&ds, sizeof(ds));
+    return r;
+}
+
+extern "C" zb_uint16_t app_cfg_nvram_size(void)
+{
+    return (zb_uint16_t)sizeof(persistent_cfg_t);
+}
+
+void app_cfg_save_cb(zb_uint8_t unused)
+{
+    ARG_UNUSED(unused);
+    zb_nvram_write_dataset(ZB_NVRAM_APP_DATA1);
+}
+
+void app_cfg_nvram_register(void)
+{
+    zb_nvram_register_app1_read_cb(app_cfg_nvram_read);
+    zb_nvram_register_app1_write_cb(app_cfg_nvram_write,
+	    app_cfg_nvram_size);
+}
+
 int main(void)
 {
-    k_work_init(&battery_measure_work, do_battery_measure);
-    k_work_init(&soil_moisture_measure_work, do_soil_moisture_measure);
+    k_work_init(&calibrate_soil_moisture_sensor_work, do_soil_moisture_calibration);
+    k_work_init_delayable(&soil_moisture_measure_work, do_soil_moisture_measure);
 
     int err = settings_subsys_init();
     //zbm::g_GlobalErrorHandler = ultimate_zb_fail;
@@ -321,6 +437,7 @@ int main(void)
     /* Register callback for handling ZCL commands. */
     auto dev_cb = zbm::tpl_device_cb<
 	zbm::dev_cb_handlers_desc_t{ .error_handler = on_dev_cb_error }
+	,zbm::on_set_attribute_value<&on_measurement_interval>(^^device_ctx_t::ep1, kAttrMeasurementInterval)
     >;
 
     ZB_ZCL_REGISTER_DEVICE_CB(dev_cb);
@@ -330,6 +447,7 @@ int main(void)
 
     err = settings_load();
 
+    app_cfg_nvram_register();
     zb_set_ed_timeout(ED_AGING_TIMEOUT_128MIN);
     zb_set_keepalive_timeout(ZB_MILLISECONDS_TO_BEACON_INTERVAL(kKeepAliveTimeout));
 
