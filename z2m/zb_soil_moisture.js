@@ -13,13 +13,6 @@
 // endpoints exposing the cluster are bound during the interview and check-ins from the
 // sleeping device are answered with checkinRsp (fast polling is granted when there are
 // pending requests such as the calibration command or attribute reads).
-//
-// Note on soil moisture reporting:
-// The firmware stores the measured value as INT16 (soil moisture percentage * 100),
-// while the standard msSoilMoisture cluster definition declares it as UINT16. ZBOSS
-// rejects configure-reporting records whose data type does not match the attribute
-// type on the device (status INVALID_TYPE), so reporting for this attribute is
-// configured manually below with the correct INT16 data type.
 
 const {Zcl} = require('zigbee-herdsman');
 const m = require('zigbee-herdsman-converters/lib/modernExtend');
@@ -32,14 +25,6 @@ const ea = exposes.access;
 const CALIBRATION = {
     dry: 0,
     wet: 1,
-};
-
-// Soil moisture reporting configuration (raw units are percentage * 100).
-const SOIL_MOISTURE_REPORTING = {
-    attribute: {ID: 0x0000, type: Zcl.DataType.INT16}, // must match the firmware attribute type
-    minimumReportInterval: 10,    // seconds; matches the default measurement interval
-    maximumReportInterval: 3600,  // seconds; force a report at least once an hour
-    reportableChange: 100,        // report when moisture changes by 1%
 };
 
 const definition = {
@@ -88,28 +73,12 @@ const definition = {
         }),
 
         // Soil moisture (msSoilMoisture 0x0408, attribute 0x0000, raw value is percentage * 100).
-        // Reporting is configured separately below due to the INT16/UINT16 type mismatch.
-        m.numeric({
-            name: 'soil_moisture',
-            cluster: 'msSoilMoisture',
-            attribute: 'measuredValue',
-            unit: '%',
-            scale: 100,
-            access: 'STATE_GET',
+        // Reporting configured on join: min 10 s (matches the default measurement interval),
+        // max 1 h, reportable change 100 (1%).
+        m.soilMoisture({
             valueMin: 0,
             valueMax: 100,
-            description: 'Measured soil moisture value',
         }),
-        {
-            configure: [
-                async (device, coordinatorEndpoint) => {
-                    const endpoint = device.getEndpoint(1);
-                    await endpoint.bind('msSoilMoisture', coordinatorEndpoint);
-                    await endpoint.configureReporting('msSoilMoisture', [SOIL_MOISTURE_REPORTING]);
-                },
-            ],
-            isModernExtend: true,
-        },
 
         // sensor_ctrl: internal soil moisture measurement interval.
         // The device stores the interval in 1/10 of a second; expose it in seconds
