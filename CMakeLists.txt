@@ -12,6 +12,7 @@ target_include_directories(app PRIVATE submodules/esp_generic_lib/include)
 
 set(SRCS 
     src/main.cpp
+    src/soil_moisture.cpp
 )
 
 target_sources(app PRIVATE ${SRCS})
