@@ -11,6 +11,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #include <ram_pwrdn.h>
 
@@ -28,7 +29,6 @@
 #include <nrfzbmcpp/tools/zbm_button_wake_factory_reset.hpp>
 #include "soil_moisture.hpp"
 
-LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 using namespace zbm::zcl::literals;
 
