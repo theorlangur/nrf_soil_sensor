@@ -22,3 +22,7 @@
 	status = "okay";
 	sense-edge-mask = <0xffff>;
 };
+
+&nfct {
+    nfct-pins-as-gpios;
+};
