@@ -5,7 +5,8 @@
 //  * soil moisture          - msSoilMoisture cluster (0x0408), reported periodically
 //  * battery percentage     - genPowerCfg cluster (0x0001), attribute 0x0021 (0.5% units)
 //  * battery voltage        - genPowerCfg cluster (0x0001), attribute 0x0020 (0.1V units)
-//  * measurement interval   - custom sensor_ctrl cluster (0xFC85), attribute 0x0000 (ms)
+//  * measurement interval   - custom sensor_ctrl cluster (0xFC85), attribute 0x0000
+//                             (raw unit is 1/10 s, exposed in seconds)
 //  * calibration command    - custom sensor_ctrl cluster (0xFC85), command 0x01
 //
 // Poll control (genPollCtrl, 0x0020) is handled by zigbee2mqtt/herdsman automatically:
@@ -55,8 +56,9 @@ const definition = {
             name: 'customSensorCtrl',
             ID: 0xFC85,
             attributes: {
-                internalMeasurementsIntervalMs: {
-                    name: 'internalMeasurementsIntervalMs',
+                // Raw unit is 1/10 of a second (e.g. 10 -> 1 s, 5 -> 0.5 s).
+                internalMeasurementsInterval: {
+                    name: 'internalMeasurementsInterval',
                     ID: 0x0000,
                     type: Zcl.DataType.UINT16,
                     write: true,
@@ -109,16 +111,20 @@ const definition = {
             isModernExtend: true,
         },
 
-        // sensor_ctrl: internal soil moisture measurement interval in milliseconds.
+        // sensor_ctrl: internal soil moisture measurement interval.
+        // The device stores the interval in 1/10 of a second; expose it in seconds
+        // (scale 10: divide by 10 on read, multiply by 10 on write).
         // Read on join, writable at any time (the device persists the new value).
         m.numeric({
             name: 'measurement_interval',
             cluster: 'customSensorCtrl',
-            attribute: 'internalMeasurementsIntervalMs',
-            unit: 'ms',
+            attribute: 'internalMeasurementsInterval',
+            unit: 's',
+            scale: 10,
             access: 'ALL',
             valueMin: 0,
-            valueMax: 65535,
+            valueMax: 6553.5,
+            precision: 1,
             description: 'Internal soil moisture measurement interval',
             entityCategory: 'config',
         }),
