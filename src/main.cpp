@@ -10,7 +10,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/settings/settings.h>
-#include <zephyr/input/input.h>
+#include <zephyr/logging/log.h>
 
 #include <ram_pwrdn.h>
 
@@ -25,7 +25,10 @@
 #include <nrfzbmcpp/zcl/zbm_zcl_power_config_tools.hpp>
 #include <nrfzbmcpp/zcl/zbm_zcl_poll_ctrl.hpp>
 #include <nrfzbmcpp/misc_zc/zbm_misc_zc_sensor_ctrl.hpp>
+#include <nrfzbmcpp/tools/zbm_button_wake_factory_reset.hpp>
 #include "soil_moisture.hpp"
+
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 using namespace zbm::zcl::literals;
 
@@ -35,12 +38,6 @@ constexpr uint32_t kKeepAliveTimeout = 1000*60*80;//80min
 
 constexpr auto kInitialCheckInInterval = 60_min_to_qs;
 constexpr auto kInitialLongPollInterval = 70_min_to_qs;//this has to be big in order for the device not to perform permanent parent requests
-constexpr zb_time_t kWakeUpLongPoll = 250;
-constexpr zb_time_t kTurboPoll = 10000;
-constexpr zb_time_t kWakeWindowDurationTicks  = ZB_MILLISECONDS_TO_BEACON_INTERVAL(10000);
-
-constexpr auto ZB_WAKEUP = INPUT_KEY_A;
-constexpr auto ZB_FACTORY_RESET = INPUT_KEY_X;
 
 
 /**********************************************************************/
@@ -163,12 +160,14 @@ std::expected<int32_t, int> measure_battery()
 
 void on_soild_moisture_calibration_changed()
 {
+    LOG_INF("soil moisture calibration changed. storing");
     //save new configuration
     zigbee_schedule_callback(app_cfg_save_cb, 0);
 }
 
 void on_soild_moisture_measured(uint16_t soilMoisture)
 {
+    LOG_INF("soil moisture measured at %d", soilMoisture);
     zigbee_schedule_callback2([](zb_uint8_t param, zb_uint16_t soilMoisture){
 	    zb_ep.template set<kAttrMeasuredValue>(soilMoisture);
     }, 0, soilMoisture);
@@ -176,19 +175,21 @@ void on_soild_moisture_measured(uint16_t soilMoisture)
 
 zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
 {
+    LOG_INF("calibrate_soil_sensor cmd with %d", param);
     soil::calibrate(soil::calibration_type_t(param));
     return {};
 }
 
 void on_measurement_interval(uint16_t interval)
 {
+    LOG_INF("measure interval changed to %d", interval);
     soil::interval_updated(interval);
     app_cfg_save_cb(0);//save new config
 }
 
 void on_zigbee_start()
 {
-    printk("on_zigbee_start\r\n");
+    LOG_INF("on_zigbee_start");
     g_ZigbeeReady = true;
     configure_poll_control<{.ep = kEP, .callback_on_check_in = nullptr, .sleepy_end_device = true}>(dev_ctx.ep1.poll_ctrl);
     //initial
@@ -205,7 +206,7 @@ extern "C" void zboss_signal_handler(zb_bufid_t bufid)
         zb_zdo_app_signal_hdr_t *pHdr;
         auto signalId = zb_get_app_signal(bufid, &pHdr);
 
-	printk("zboss_signal_handler: signal: %d;\r\n", signalId);
+	//LOG_INF("zboss_signal_handler: signal %d", signalId);
 	auto ret = zbm::tpl_signal_handler<zb_ctx,
 	    zbm::sig_handlers_t{ZB_BDB_SIGNAL_DEVICE_REBOOT, ^^on_zigbee_start},
 	    zbm::sig_handlers_t{ZB_BDB_SIGNAL_STEERING, ^^on_zigbee_start},
@@ -218,50 +219,25 @@ extern "C" void zboss_signal_handler(zb_bufid_t bufid)
     }							
 }
 
-void restore_long_poll_stop_turbo(uint8_t p)
+void on_dev_cb_error(int err)
 {
-    zb_zdo_pim_turbo_poll_continuous_leave(0);
-    zb_zdo_pim_set_long_poll_interval(kInitialLongPollInterval * 4 * 1000);
+    LOG_ERR("on_dev_cb_error: %d", err);
 }
 
+/**********************************************************************/
+/* handling wakeup and factory reset                                  */
+/**********************************************************************/
 static void zb_button_input_cb(struct input_event *evt, void *user_data)
 {
-    printk("zb_button_input_cb: %d; val=%d\r\n", evt->code, evt->value);
-    if (evt->sync == 0 || evt->value == 0) {
-	return;
-    }
-
-    switch(evt->code)
-    {
-	case ZB_WAKEUP://short press
-	    {
-		if (!ZB_JOINED())
-		    return;
-
-		printk("start turbo poll for 10s\r\n");
-		zigbee_schedule_callback([](uint8_t){ 
-			zigbee_schedule_alarm_cancel(restore_long_poll_stop_turbo, ZB_ALARM_ALL_CB);
-			zb_zdo_pim_set_long_poll_interval(kWakeUpLongPoll);
-			zb_zdo_pim_start_turbo_poll_continuous(kTurboPoll);
-			zigbee_schedule_alarm(restore_long_poll_stop_turbo, 0, kWakeWindowDurationTicks);
-		}, 0);
-	    }
-	    break;
-	case ZB_FACTORY_RESET://long press
-	    {
-		zigbee_schedule_callback(zb_bdb_reset_via_local_action,0);
-	    }
-	default:
-	    break;
-    }
+    return zbm::tools::wake_factory_reset_hander_t<zbm::tools::wake_factory_reset_hander_cfg_t{
+	.pPollCtrl = &dev_ctx.ep1.poll_ctrl
+    }>::input_cb(evt, user_data);
 }
 INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(long_presses_zb)), zb_button_input_cb, NULL);
 
-void on_dev_cb_error(int err)
-{
-    printk("on_dev_cb_error: %d\r\n", err);
-}
-
+/**********************************************************************/
+/* handling saving/loading configuration                              */
+/**********************************************************************/
 extern "C" void app_cfg_nvram_read(zb_uint8_t page, zb_uint32_t pos, zb_uint16_t len)
 {
     persistent_cfg_t ds = { 0 };
@@ -310,13 +286,16 @@ void app_cfg_nvram_register(void)
 	    app_cfg_nvram_size);
 }
 
+/**********************************************************************/
+/* MAIN                                                               */
+/**********************************************************************/
 int main(void)
 {
     int err = settings_subsys_init();
     //zbm::g_GlobalErrorHandler = ultimate_zb_fail;
 
     g_Battery.setup();
-    soil::setup({
+    auto res = soil::setup({
 	    .soil_adc_channel = &soil_adc_channel,
 	    .pCalibrationData = &dev_ctx.cfg,
 	    .pSensorCtrl = &dev_ctx.ep1.sensor_ctrl,
@@ -324,6 +303,11 @@ int main(void)
 	    .measurement_cb = on_soild_moisture_measured,
 	    .calibration_cb = on_soild_moisture_calibration_changed,
     });
+    if (!res)
+    {
+	LOG_ERR("Failed with %d", res.error());
+	return res.error();
+    }
 
     /* Register callback for handling ZCL commands. */
     auto dev_cb = zbm::tpl_device_cb<
@@ -347,7 +331,7 @@ int main(void)
 
     zigbee_enable();
 
-    printk("sleeping forever\r\n");
+    LOG_INF("Sleeping forever");
     while (1) {
 	k_sleep(K_FOREVER);
     }
