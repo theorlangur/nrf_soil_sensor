@@ -1,6 +1,9 @@
 // Zigbee2MQTT external converter for the DIY soil moisture sensor
 // (nRF54L15 + ZBOSS firmware based on the nrf_zbm_cpp library).
 //
+// Zigbee2MQTT >= 2.0 expects external converters as ECMAScript modules,
+// hence this file is an .mjs module (default export = device definition).
+//
 // Exposes:
 //  * soil moisture          - msSoilMoisture cluster (0x0408), reported periodically
 //  * battery percentage     - genPowerCfg cluster (0x0001), attribute 0x0021 (0.5% units)
@@ -14,12 +17,9 @@
 // sleeping device are answered with checkinRsp (fast polling is granted when there are
 // pending requests such as the calibration command or attribute reads).
 
-const {Zcl} = require('zigbee-herdsman');
-const m = require('zigbee-herdsman-converters/lib/modernExtend');
-const exposes = require('zigbee-herdsman-converters/lib/exposes');
-
-const e = exposes.presets;
-const ea = exposes.access;
+import {Zcl} from 'zigbee-herdsman';
+import {deviceAddCustomCluster, battery, soilMoisture, numeric} from 'zigbee-herdsman-converters/lib/modernExtend';
+import {presets, access} from 'zigbee-herdsman-converters/lib/exposes';
 
 // Calibration types accepted by the firmware 'calibrate' command (sensor_ctrl 0xFC85, cmd 0x01).
 const CALIBRATION = {
@@ -37,7 +37,7 @@ const definition = {
     extend: [
         // Custom sensor_ctrl cluster (0xFC85) of the device firmware.
         // This extend must stay first: everything below refers to the cluster by name.
-        m.deviceAddCustomCluster('customSensorCtrl', {
+        deviceAddCustomCluster('customSensorCtrl', {
             name: 'customSensorCtrl',
             ID: 0xFC85,
             attributes: {
@@ -67,7 +67,7 @@ const definition = {
 
         // Battery percentage (attribute 0x0021, 0.5% units -> /2) and voltage
         // (attribute 0x0020, 0.1V units -> *100 = mV), both with reporting configured on join.
-        m.battery({
+        battery({
             voltage: true,
             voltageReporting: true,
         }),
@@ -75,7 +75,7 @@ const definition = {
         // Soil moisture (msSoilMoisture 0x0408, attribute 0x0000, raw value is percentage * 100).
         // Reporting configured on join: min 10 s (matches the default measurement interval),
         // max 1 h, reportable change 100 (1%).
-        m.soilMoisture({
+        soilMoisture({
             valueMin: 0,
             valueMax: 100,
         }),
@@ -84,7 +84,7 @@ const definition = {
         // The device stores the interval in 1/10 of a second; expose it in seconds
         // (scale 10: divide by 10 on read, multiply by 10 on write).
         // Read on join, writable at any time (the device persists the new value).
-        m.numeric({
+        numeric({
             name: 'measurement_interval',
             cluster: 'customSensorCtrl',
             attribute: 'internalMeasurementsInterval',
@@ -102,7 +102,7 @@ const definition = {
         // (not in soil/water) and send 'dry', or immerse it in water and send 'wet'.
         {
             exposes: [
-                e.enum('calibrate', ea.SET, Object.keys(CALIBRATION))
+                presets.enum('calibrate', access.SET, Object.keys(CALIBRATION))
                     .withLabel('Calibrate')
                     .withDescription('Calibrate the soil moisture sensor: put it in dry air (not in soil/water) and set "dry", or immerse it in water and set "wet".')
                     .withCategory('config'),
@@ -126,4 +126,4 @@ const definition = {
     ],
 };
 
-module.exports = definition;
+export default definition;
