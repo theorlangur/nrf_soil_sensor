@@ -283,6 +283,8 @@ zbm::cmd_handling_result_t calibrate_soil_sensor(uint32_t param)
 
 void on_measurement_interval(uint16_t interval)
 {
+    k_work_reschedule(&soil_moisture_measure_work, K_MSEC(interval));
+    app_cfg_save_cb(0);//save new config
 }
 
 void on_zigbee_start()
@@ -291,7 +293,7 @@ void on_zigbee_start()
     g_ZigbeeReady = true;
     configure_poll_control<{.ep = kEP, .callback_on_check_in = nullptr, .sleepy_end_device = true}>(dev_ctx.ep1.poll_ctrl);
     //initial
-    k_work_schedule(&soil_moisture_measure_work, K_NO_WAIT);
+    k_work_reschedule(&soil_moisture_measure_work, K_NO_WAIT);
 }
 
 /**@brief Zigbee stack event handler.
