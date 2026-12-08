@@ -67,20 +67,19 @@ struct ep1_t
     zbm::misc_zc::sensor_ctrl_t sensor_ctrl;
 };
 
-struct device_ctx_t
+//device-wide persistence policy: Debounced - autosaved attribute writes
+//(and zbm::mark_persisted_data_dirty) only mark the dataset dirty; a
+//one-shot alarm stores it 2 s after the last write of a burst (each write
+//restarts the window). Default alternative: persist_save_mode_t::Immediate
+//(store synchronously at every write)
+struct
+    [[=zbm::persist_policy_a{.mode = zbm::persist_save_mode_t::Debounced, .window_ms = 2000}]]
+    device_ctx_t
 {
     [[=zbm::ep_a{.ep = kEP, .dev_id=kDEV_ID, .dev_ver=1}]]
     ep1_t ep1;
+    [[=zbm::persist_a{}]]
     soil::calibration_data_t cfg;
-};
-
-constexpr uint8_t kCurrentStreamingVersion = 1;
-struct persistent_cfg_t
-{
-    uint8_t version = kCurrentStreamingVersion;
-    uint8_t unused = 0;
-    soil::calibration_data_t calibration_data;
-    uint16_t measurement_interval;
 };
 
 //attribute shortcuts for template arguments
@@ -184,7 +183,10 @@ void on_measurement_interval(uint16_t interval)
 {
     LOG_INF("measure interval changed to %d", interval);
     soil::interval_updated(interval);
-    app_cfg_save_cb(0);//save new config
+    //no explicit save needed here: the attribute is annotated with
+    //[[=zbm::persist_a]] (autosave), so the framework persists the
+    //dataset according to the device persistence policy (see
+    //[[=zbm::persist_policy_a]] on device_ctx_t)
 }
 
 void on_zigbee_start()
@@ -237,53 +239,23 @@ INPUT_CALLBACK_DEFINE(DEVICE_DT_GET(DT_NODELABEL(long_presses_zb)), zb_button_in
 
 /**********************************************************************/
 /* handling saving/loading configuration                              */
+/*                                                                     */
+/* dev_ctx.cfg and the sensor_ctrl.internal_measurements_interval      */
+/* attribute are annotated with [[=zbm::persist_a]]: the framework     */
+/* generates the NVRAM dataset image and registers the ZBOSS          */
+/* read/write callbacks (see zbm::register_persisted_data below).      */
+/* The [[=zbm::persist_policy_a]] annotation on device_ctx_t selects   */
+/* when stores happen - here Debounced: autosaved attribute writes     */
+/* only mark the dataset dirty and a one-shot alarm persists it after  */
+/* a quiet window; plain (non-attribute) members are stored on         */
+/* explicit request.                                                   */
 /**********************************************************************/
-extern "C" void app_cfg_nvram_read(zb_uint8_t page, zb_uint32_t pos, zb_uint16_t len)
-{
-    persistent_cfg_t ds = { 0 };
-    zb_uint16_t n = (len < sizeof(ds)) ? len : (zb_uint16_t)sizeof(ds);
-    if (zb_nvram_read_data(page, pos, (zb_uint8_t *)&ds, n) != RET_OK) {
-	return; /* keep compiled-in defaults */
-    }
-    switch (ds.version) {
-	case kCurrentStreamingVersion:
-	    {
-		dev_ctx.cfg = ds.calibration_data;
-		dev_ctx.ep1.sensor_ctrl.internal_measurements_interval = ds.measurement_interval;
-	    }
-	    break;
-	    /* case 0: migrate_v0_to_v1(&ds); m_cfg = ds; break; */
-	default:
-	    break; /* unknown version: defaults */
-    }
-}
-
-extern "C" zb_ret_t app_cfg_nvram_write(zb_uint8_t page, zb_uint32_t pos)
-{
-    persistent_cfg_t ds = {};
-    ds.calibration_data = dev_ctx.cfg;
-    ds.measurement_interval = dev_ctx.ep1.sensor_ctrl.internal_measurements_interval;
-    auto r = zb_nvram_write_data(page, pos,
-     (zb_uint8_t *)&ds, sizeof(ds));
-    return r;
-}
-
-extern "C" zb_uint16_t app_cfg_nvram_size(void)
-{
-    return (zb_uint16_t)sizeof(persistent_cfg_t);
-}
-
 void app_cfg_save_cb(zb_uint8_t unused)
 {
     ARG_UNUSED(unused);
-    zb_nvram_write_dataset(ZB_NVRAM_APP_DATA1);
-}
-
-void app_cfg_nvram_register(void)
-{
-    zb_nvram_register_app1_read_cb(app_cfg_nvram_read);
-    zb_nvram_register_app1_write_cb(app_cfg_nvram_write,
-	    app_cfg_nvram_size);
+    //store the calibration data (App1 dataset); runs in the ZBOSS thread
+    //via zigbee_schedule_callback
+    zbm::save_persisted<^^dev_ctx>(zbm::nvram_dataset_t::App1);
 }
 
 /**********************************************************************/
@@ -322,7 +294,7 @@ int main(void)
 
     err = settings_load();
 
-    app_cfg_nvram_register();
+    zbm::register_persisted_data<^^dev_ctx>();
     zb_set_ed_timeout(ED_AGING_TIMEOUT_128MIN);
     zb_set_keepalive_timeout(ZB_MILLISECONDS_TO_BEACON_INTERVAL(kKeepAliveTimeout));
 
